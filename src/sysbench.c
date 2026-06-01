@@ -103,6 +103,9 @@ sb_arg_t general_args[] =
   SB_OPT("thread-stack-size", "size of stack per thread", "64K", SIZE),
   SB_OPT("thread-init-timeout", "wait time in seconds for worker threads to initialize", "30", INT),
   SB_OPT("rate", "average transactions rate. 0 for unlimited rate", "0", INT),
+  SB_OPT("rate-best-effort",
+         "when the event queue overflows in --rate mode, drop generated events "
+         "and continue instead of failing", "off", BOOL),
   SB_OPT("report-interval", "periodically report intermediate statistics with "
          "a specified interval in seconds. 0 disables intermediate reports",
          "0", INT),
@@ -885,12 +888,14 @@ static void *eventgen_thread_proc(void *arg)
     tx_rate. Alternatively, we can use Lambda = tx_rate / 1e9
   */
   const double lambda = 1e9 / sb_globals.tx_rate;
+  const bool   rate_best_effort = sb_get_value_flag("rate_best_effort");
+  bool         queue_overflow_warned = false;
 
   uint64_t curr_ns = sb_timer_value(&sb_exec_timer);
   uint64_t intr_ns = sb_rand_exp(lambda);
   uint64_t next_ns = curr_ns + intr_ns;
 
-  for (int i = 0; ; i = (i+1) % MAX_QUEUE_LEN)
+  for (int i = 0; ; )
   {
     curr_ns = sb_timer_value(&sb_exec_timer);
     intr_ns = sb_rand_exp(lambda);
@@ -912,13 +917,30 @@ static void *eventgen_thread_proc(void *arg)
     if (ck_ring_enqueue_spmc(&queue_ring, queue_ring_buffer,
                              &queue_array[i]) == false)
     {
-      sb_globals.error = 1;
-      log_text(LOG_FATAL,
-               "The event queue is full. This means the worker threads are "
-               "unable to keep up with the specified event generation rate");
-      pthread_cond_broadcast(&queue_cond);
-      return NULL;
+      if (!rate_best_effort)
+      {
+        sb_globals.error = 1;
+        log_text(LOG_FATAL,
+                 "The event queue is full. This means the worker threads are "
+                 "unable to keep up with the specified event generation rate");
+        pthread_cond_broadcast(&queue_cond);
+        return NULL;
+      }
+
+      if (!queue_overflow_warned)
+      {
+        log_text(LOG_WARNING,
+                 "The event queue is full. This means the worker threads are "
+                 "unable to keep up with the specified event generation rate. "
+                 "Continuing in best-effort mode because --rate-best-effort=on");
+        queue_overflow_warned = true;
+      }
+
+      continue;
     }
+
+    /* Keep the unpublished scratch slot until the enqueue succeeds. */
+    i = (i + 1) % MAX_QUEUE_LEN;
 
     /* Wake up one waiting thread, if there are any */
     pthread_cond_signal(&queue_cond);
